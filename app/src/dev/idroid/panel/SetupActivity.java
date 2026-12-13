@@ -708,7 +708,10 @@ public final class SetupActivity extends Activity {
             next.setEnabled(false);
         } else {
             if (cpu) item(R.string.gpu_title, getString(R.string.notice_cpu), AMBER);
-            text(body, getText(R.string.notice_expected), 15, AMBER);
+            // Under the item's words (Ui.check's mark column), so that the amber note lines up
+            // with the amber finding above it.
+            TextView expected = text(body, getText(R.string.notice_expected), 15, AMBER);
+            expected.setPadding(dp(28), 0, 0, 0);
         }
         next.setText(getString(R.string.notice_continue));
     }
