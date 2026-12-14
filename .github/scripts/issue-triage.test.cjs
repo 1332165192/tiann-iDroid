@@ -82,7 +82,7 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
         comments: new Map([[number, comments], [1601, []]]),
         releases: structuredClone(RELEASES), outputs: {}, posts: [], updates: [], closes: [], warnings: [],
         createdLabels: [], listing: null, listParams: null, onComments: null,
-        tracking: new Set(), duplicateOf: new Map(), events: new Map(), edits: [], closeError: null,
+        tracking: new Set(), duplicateOf: new Map(), events: new Map(), bodyEdits: new Map(), edits: [], closeError: null,
     };
     const events = issueNumber => {
         if (!state.events.has(issueNumber)) state.events.set(issueNumber, []);
@@ -177,7 +177,10 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
                     ...(state.tracking.has(variables.number) ? [{ __typename: 'MarkedAsDuplicateEvent', canonical: { number: variables.number } }] : []),
                     ...(canonical ? [{ __typename: 'MarkedAsDuplicateEvent', canonical: { number: canonical } }] : []),
                 ];
-                return { repository: { issue: { timelineItems: { nodes } } } };
+                return { repository: { issue: {
+                    timelineItems: { nodes },
+                    userContentEdits: { nodes: state.bodyEdits.get(variables.number) ?? [] },
+                } } };
             }
             assert.match(query, /closeIssue/);
             if (state.closeError) throw state.closeError;
@@ -203,7 +206,7 @@ function harness(t, { number = 1700, issueOverrides = {}, comments = [], event }
             return publishTriage({ github, context, core, env: { ...env, ISSUE_NUMBER: String(number), ...extra } });
         },
         markError: () => markTriageError({ github, context, core, env: { ...env, ISSUE_NUMBER: String(number) } }),
-        logs: (extra = {}) => handleLogs({ github, context, core, env: { ...env, ...extra } }),
+        logs: (issueNumber = number) => handleLogs({ github, context, core, env: { ...env, ISSUE_NUMBER: String(issueNumber) } }),
     };
 }
 
@@ -776,21 +779,23 @@ test('a label failure warns but keeps the published triage', async t => {
 });
 
 const NO_LOGS_BODY = FORM('_No response_');
+const BOT_CLOSED = { state: 'closed', closed_at: '2026-12-14T02:10:00Z', closed_by: { login: 'github-actions[bot]', type: 'Bot' } };
+const EDITED_BY = (login, editedAt) => ({ editedAt, editor: { login } });
 
-test('a report without logs is picked for closing, not for the model', async t => {
+test('a report without logs is picked for the logs rule, not for the model', async t => {
     const opened = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, event: { action: 'opened' } });
     const found = await opened.discover();
-    assert.deepEqual([found.issues, found.noLogs], [[], [1700]]);
-    assert.equal(opened.state.outputs.no_logs, '[1700]');
+    assert.deepEqual([found.issues, found.logs], [[], [1700]]);
+    assert.equal(opened.state.outputs.logs, '[1700]');
     assert.equal(opened.state.outputs.issues, '[]');
 
     // The sweep catches one whose event was missed; an old one nobody new wrote on stays.
     const missed = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
     missed.state.listing = [missed.live()];
-    assert.deepEqual((await missed.discover()).noLogs, [1700]);
+    assert.deepEqual((await missed.discover()).logs, [1700]);
     const old = harness(t, { issueOverrides: { body: NO_LOGS_BODY, created_at: '2026-12-10T00:00:00Z' } });
     old.state.listing = [old.live()];
-    assert.deepEqual((await old.discover()).noLogs, []);
+    assert.deepEqual((await old.discover()).logs, []);
 
     // The project's issues and threads are not the rule's.
     const answered = harness(t, {
@@ -798,91 +803,101 @@ test('a report without logs is picked for closing, not for the model', async t =
         comments: [comment('tiann', 'Which phone?', { author_association: 'OWNER' })],
         event: { action: 'opened' },
     });
-    assert.deepEqual((await answered.discover()).noLogs, []);
+    assert.deepEqual((await answered.discover()).logs, []);
+});
+
+test('the sweep hands what is still labelled needs-logs to the logs rule; an event does not', async t => {
+    const h = harness(t, { issueOverrides: { created_at: '2026-12-10T00:00:00Z', labels: [{ name: 'needs-logs' }] } });
+    h.state.issues.set(1701, issue(1701, { body: NO_LOGS_BODY, created_at: '2026-12-10T00:00:00Z', labels: [{ name: 'needs-logs' }] }));
+    h.state.comments.set(1701, []);
+    h.state.listing = [];
+    assert.deepEqual((await h.discover()).logs, [1700, 1701]);
+
+    const event = harness(t, { issueOverrides: { labels: [{ name: 'needs-logs' }] }, event: { action: 'opened' } });
+    assert.deepEqual((await event.discover()).logs, []);
 });
 
 test('a report without logs is closed with one reply that announces it only once it is closed', async t => {
     const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
-    const { closed } = await h.logs({ NO_LOGS: '[1700]' });
-    assert.deepEqual(closed, [1700]);
+    assert.deepEqual(await h.logs(), { outcome: 'closed' });
     assert.deepEqual(h.state.closes, [{ issue: 'I_1700', reason: 'NOT_PLANNED', duplicate: null }]);
     assert.equal(h.state.posts.length, 1);
     assert.doesNotMatch(h.state.posts[0].body, /Closing/);
-    assert.ok(h.state.posts[0].body.endsWith(`${marker(inputId(h.live(), []), 'pending')}\n*iDroid Bot*`));
+    assert.ok(h.state.posts[0].body.endsWith(`${marker(inputId(h.live(), []), 'pending', 'logs')}\n*iDroid Bot*`));
     const reply = h.triage();
     assert.match(reply, /Share logs/);
-    assert.match(reply, /Closing until the logs are here: reply with them, and it is reopened/);
-    assert.ok(reply.endsWith(`${marker(inputId(h.live(), []), 'closed')}\n*iDroid Bot*`));
+    assert.match(reply, /Add them in a comment here \(or edit them into the report\) and it is looked at again/);
+    assert.ok(reply.endsWith(`${marker(inputId(h.live(), []), 'closed', 'logs')}\n*iDroid Bot*`));
     assert.deepEqual(h.labels(), ['bug', 'triage:needs-info', 'needs-logs']);
-    assert.equal(h.state.outputs.closed, '[1700]');
+    assert.equal(h.state.outputs.outcome, 'closed');
 
     // Run again (a second event, a sweep): nothing more is said.
-    await h.logs({ NO_LOGS: '[1700]', SWEEP: 'true' });
+    await h.logs();
     assert.equal(h.state.posts.length, 1);
     assert.equal(h.state.closes.length, 1);
 });
 
-test('the logs rule leaves alone what got its logs, and the project\'s threads', async t => {
+test('the logs rule leaves alone what got its logs, and everything triage stays out of, labels included', async t => {
     const given = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
     given.state.comments.get(1700).push(comment('reporter', `Logs: ${LOG_URL}`));
-    await given.logs({ NO_LOGS: '[1700]' });
+    await given.logs();
     assert.deepEqual([given.state.posts, given.state.closes], [[], []]);
 
-    const answered = harness(t, {
-        issueOverrides: { body: NO_LOGS_BODY },
-        comments: [comment('tiann', 'Which phone?', { author_association: 'MEMBER' })],
-    });
-    await answered.logs({ NO_LOGS: '[1700]' });
-    assert.deepEqual([answered.state.posts, answered.state.closes], [[], []]);
+    for (const [name, setup] of [
+        ['the project answered', { comments: [comment('tiann', 'Which phone?', { author_association: 'MEMBER' })] }],
+        ['bot-skip', { issueOverrides: { labels: [{ name: 'bot-skip' }, { name: 'needs-logs' }] } }],
+        ['the project opened it', { issueOverrides: { author_association: 'COLLABORATOR', labels: [{ name: 'needs-logs' }] } }],
+    ]) {
+        for (const body of [NO_LOGS_BODY, FORM()]) {
+            const h = harness(t, { ...setup, issueOverrides: { body, labels: [{ name: 'needs-logs' }], ...setup.issueOverrides } });
+            const before = h.labels();
+            await h.logs();
+            assert.deepEqual([h.state.posts, h.state.closes], [[], []], name);
+            assert.deepEqual(h.labels(), before, name);
+        }
+    }
 
-    await assert.rejects(given.logs({ NO_LOGS: '["1700; rm"]' }), /Invalid NO_LOGS/);
+    const tracking = harness(t, { issueOverrides: { labels: [{ name: 'needs-logs' }] } });
+    tracking.state.tracking.add(1700);
+    await tracking.logs();
+    assert.deepEqual(tracking.labels(), ['needs-logs']);
 });
 
 test('a closing that fails leaves the reply pending, and the next run finishes it', async t => {
     const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
     h.state.closeError = Object.assign(new Error('GraphQL is down'), { status: 502 });
-    await assert.rejects(h.logs({ NO_LOGS: '[1700]' }), /#1700: GraphQL is down/);
+    await assert.rejects(h.logs(), /GraphQL is down/);
     assert.equal(h.live().state, 'open');
     assert.doesNotMatch(h.triage(), /Closing/);
 
     h.state.closeError = null;
-    await h.logs({ NO_LOGS: '[1700]' });
+    await h.logs();
     assert.equal(h.state.posts.length, 1);
     assert.equal(h.state.closes.length, 1);
     assert.match(h.triage(), /Closing until the logs are here/);
 });
 
-test('the sweep closes what is still labelled needs-logs without them, and unlabels what got them', async t => {
-    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'bug' }, { name: 'needs-logs' }, { name: 'triage:needs-info' }] } });
-    h.state.issues.set(1701, issue(1701, { labels: [{ name: 'needs-logs' }, { name: 'triage:needs-info' }] }));
-    h.state.comments.set(1701, []);
-    h.state.issues.set(1702, issue(1702, { body: NO_LOGS_BODY, labels: [{ name: 'needs-logs' }] }));
-    h.state.comments.set(1702, [comment('tiann', 'Logs, please.', { author_association: 'OWNER' })]);
-    const { closed } = await h.logs({ SWEEP: 'true' });
-    assert.deepEqual(closed, [1700]);
-    assert.equal(h.live().state, 'closed');
-    // #1701 has its logs: the label goes, the triage label stays.
-    assert.deepEqual(h.state.issues.get(1701).labels.map(label => label.name), ['triage:needs-info']);
-    assert.equal(h.state.issues.get(1701).state, 'open');
-    // #1702's thread is the project's.
-    assert.equal(h.state.issues.get(1702).state, 'open');
-    assert.deepEqual(h.state.posts.map(post => post.issue_number), [1700]);
+test('what is labelled needs-logs is closed without logs, and only unlabelled with them', async t => {
+    const without = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'bug' }, { name: 'needs-logs' }, { name: 'triage:needs-info' }] } });
+    assert.deepEqual(await without.logs(), { outcome: 'closed' });
+    assert.equal(without.live().state, 'closed');
 
-    // Without SWEEP (an issue's own event), labelled issues are not looked at.
-    const event = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'needs-logs' }] } });
-    assert.deepEqual((await event.logs({ NO_LOGS: '[]' })).closed, []);
+    const given = harness(t, { issueOverrides: { labels: [{ name: 'needs-logs' }, { name: 'triage:needs-info' }] } });
+    assert.deepEqual(await given.logs(), { outcome: 'unlabelled' });
+    assert.deepEqual(given.labels(), ['triage:needs-info']);
+    assert.equal(given.live().state, 'open');
+    assert.deepEqual(given.state.posts, []);
 });
 
 test('closed for want of logs: a reply without them changes nothing, one with them reopens it for triage', async t => {
     const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY } });
-    await h.logs({ NO_LOGS: '[1700]' });
-    const closedAt = '2026-12-14T02:10:00Z';
-    Object.assign(h.live(), { closed_at: closedAt, closed_by: { login: 'github-actions[bot]', type: 'Bot' } });
+    await h.logs();
+    Object.assign(h.live(), BOT_CLOSED);
 
     h.state.comments.get(1700).push(comment('reporter', 'Why was this closed?', { created_at: '2026-12-14T02:20:00Z' }));
     h.state.listing = [h.live()];
     const silent = await h.discover();
-    assert.deepEqual([silent.issues, silent.noLogs], [[], []]);
+    assert.deepEqual([silent.issues, silent.logs], [[], []]);
     assert.equal(silent.skipped[0].reason, 'it still has no logs');
 
     h.state.comments.get(1700).push(comment('reporter', `Here: ${LOG_URL}`, { created_at: '2026-12-14T02:30:00Z' }));
@@ -891,17 +906,39 @@ test('closed for want of logs: a reply without them changes nothing, one with th
     const snapshot = await h.prepare();
     assert.equal(snapshot.mode, 'after_close');
     assert.equal(snapshot.has_logs, true);
+    assert.equal(snapshot.previous_triage, null);
     await h.publish(answer({ category: 'bug', duplicate_of: null, references: [] }));
     assert.equal(h.live().state, 'open');
     assert.equal(h.state.outputs.outcome, 'reopened');
     assert.deepEqual(h.labels(), ['bug', 'triage:bug']);
 });
 
-test('closed for want of logs: editing them into the report reopens it for triage too', async t => {
+test('a closing for want of logs is not a triage round', async t => {
+    // Two triages already: the closing for want of logs must leave the third for the logs.
+    const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY, labels: [{ name: 'needs-logs' }] }, comments: [triageComment('a'), triageComment('b')] });
+    await h.logs();
+    Object.assign(h.live(), BOT_CLOSED);
+    h.state.comments.get(1700).push(comment('reporter', `Here: ${LOG_URL}`, { created_at: '2026-12-14T02:30:00Z' }));
+    assert.deepEqual((await h.discover({ ISSUE_NUMBER: '1700' })).issues, [1700]);
+    await h.prepare();
+    assert.equal(h.state.outputs.should_triage, 'true');
+});
+
+test('closed for want of logs: its author editing them in reopens it for triage; a maintainer\'s edit does not', async t => {
     const h = harness(t, { issueOverrides: { body: NO_LOGS_BODY }, event: { action: 'edited' } });
-    await h.logs({ NO_LOGS: '[1700]' });
-    Object.assign(h.live(), { closed_at: '2026-12-14T02:10:00Z', closed_by: { login: 'github-actions[bot]', type: 'Bot' } });
+    await h.logs();
+    Object.assign(h.live(), BOT_CLOSED);
     assert.deepEqual((await h.discover()).issues, [], 'nothing changed yet');
+
+    // A maintainer fixes the report's formatting, logs included or not: the sweep leaves it.
+    const byMaintainer = harness(t, { issueOverrides: { ...BOT_CLOSED, body: FORM() } });
+    byMaintainer.state.bodyEdits.set(1700, [EDITED_BY('tiann', '2026-12-14T02:40:00Z')]);
+    byMaintainer.state.comments.get(1700).push(triageComment('a', { state: 'closed' }));
+    byMaintainer.state.listing = [byMaintainer.live()];
+    assert.deepEqual((await byMaintainer.discover()).issues, []);
+
+    // Its author edits the logs in.
     h.live().body = FORM();
+    h.state.bodyEdits.set(1700, [EDITED_BY('reporter', '2026-12-14T00:05:00Z'), EDITED_BY('reporter', '2026-12-14T02:40:00Z')]);
     assert.deepEqual((await h.discover()).issues, [1700]);
 });

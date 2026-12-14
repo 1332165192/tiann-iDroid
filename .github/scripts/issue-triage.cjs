@@ -14,6 +14,7 @@ const VERSION = 1;
 const MARKER = 'idroid-issue-triage';
 const DEFAULT_MAX_TRIAGES = 10;
 const DEFAULT_SWEEP_HOURS = 6;
+const MAX_LOGS_PER_SWEEP = 100;
 // A thread the bot has answered this often needs a person, not another round.
 const MAX_ROUNDS = 3;
 const MAX_COMMENT = 4000;
@@ -66,7 +67,7 @@ function noLogsReply(repository, closed) {
     const reply = `This report has no logs, and without them we can hardly tell what went wrong. Right after the problem, before opening the app again: long-press iDroid's icon → **Settings** → **Share logs**, and drop the ZIP file into a comment here.
 
 Questions and ideas go to [Discussions](https://github.com/${repository}/discussions); most stuck first boots are answered in the [known issues](https://github.com/${repository}/blob/main/KNOWN-ISSUES.md).`;
-    return closed ? `${reply}\n\nClosing until the logs are here: reply with them, and it is reopened and looked at.` : reply;
+    return closed ? `${reply}\n\nClosing until the logs are here. Add them in a comment here (or edit them into the report) and it is looked at again: reopened, unless the logs show it is followed elsewhere or already fixed.` : reply;
 }
 
 function hash(value) {
@@ -108,21 +109,29 @@ function inputId(issue, comments, title = issue.title) {
     ]);
 }
 
-// A triage comment is "pending" while the closing it announces has not happened yet; it is
-// rewritten as "closed" once it has. A pending one does not count as a published triage: a
-// run by hand finishes it, in the same comment.
-function marker(id, state = 'done') {
-    return `<!-- ${MARKER}:v${VERSION}:${id}${state === 'done' ? '' : `:${state}`} -->`;
+// The bot's two kinds of answer: a triage (the model's), and the fixed reply that closes a
+// report without logs. Only triages count as rounds.
+const MARKERS = { triage: MARKER, logs: 'idroid-issue-logs' };
+
+// An answer is "pending" while the closing it announces has not happened yet; it is
+// rewritten as "closed" once it has. A pending one does not count as published: the next run
+// finishes it, in the same comment.
+function marker(id, state = 'done', kind = 'triage') {
+    return `<!-- ${MARKERS[kind]}:v${VERSION}:${id}${state === 'done' ? '' : `:${state}`} -->`;
 }
 
-function triageComments(comments, env) {
+function botAnswers(comments, env, kinds) {
     return comments.filter(comment =>
         isOurBot(comment.user, env)
         && (comment.body || '').includes(SIGNATURE)
-        && (comment.body || '').includes(`<!-- ${MARKER}:`)
+        && kinds.some(kind => (comment.body || '').includes(`<!-- ${MARKERS[kind]}:`))
     ).sort((left, right) =>
         Date.parse(right.created_at || 0) - Date.parse(left.created_at || 0) || right.id - left.id
     );
+}
+
+function triageComments(comments, env) {
+    return botAnswers(comments, env, ['triage']);
 }
 
 function hasTriage(comments, id, env) {
@@ -130,8 +139,8 @@ function hasTriage(comments, id, env) {
         comment.body.includes(marker(id)) || comment.body.includes(marker(id, 'closed')));
 }
 
-function pendingTriage(comments, id, env) {
-    return triageComments(comments, env).find(comment => comment.body.includes(marker(id, 'pending')));
+function pendingAnswer(comments, id, env, kind = 'triage') {
+    return botAnswers(comments, env, [kind]).find(comment => comment.body.includes(marker(id, 'pending', kind)));
 }
 
 function hasLogs(issue, comments) {
@@ -160,15 +169,15 @@ function closedByBot(issue, env) {
 }
 
 // The bot closed it (a triage, a report without logs, or the old week without logs), and its
-// author wrote since: a comment after the closing, or an edit that changed what the bot last
-// answered (the logs edited into the report).
+// author wrote since: a comment after the closing, or an edit of the report itself (the logs
+// edited into it) by its author, as the report's edit history says. A maintainer's edit is
+// not the author's. Before the timeline is read (a first, cheap look), an edit cannot be
+// ruled out.
 function reopenable(issue, comments, env, timeline) {
     if (!closedByBot(issue, env)) return false;
     const closedAt = Date.parse(issue.closed_at || 0);
     if (authorComments(issue, comments).some(comment => Date.parse(comment.created_at || 0) > closedAt)) return true;
-    const last = triageComments(comments, env)[0];
-    const id = inputId(issue, comments, timeline?.authorTitle ?? issue.title);
-    return Boolean(last) && !last.body.includes(`<!-- ${MARKER}:v${VERSION}:${id}`);
+    return !timeline || Date.parse(timeline.authorEditedAt || 0) > closedAt;
 }
 
 // What keeps the bot out of an issue altogether: neither triage nor the logs rule touch it.
@@ -243,6 +252,7 @@ function sameLogin(left, right) {
 // - reopenedByPerson: the last closing was the bot's (a triage, or the week without logs),
 //   and someone other than the bot reopened it since.
 // - authorTitle: the title as its author last wrote it, through any renaming by others.
+// - authorEditedAt: when its author last edited the report itself (its edit history).
 async function readTimeline(github, request, issue, env) {
     const data = await github.graphql(`query($owner: String!, $repo: String!, $number: Int!) {
         repository(owner: $owner, name: $repo) {
@@ -256,6 +266,7 @@ async function readTimeline(github, request, issue, env) {
                         ... on RenamedTitleEvent { actor { login } previousTitle currentTitle }
                     }
                 }
+                userContentEdits(last: 20) { nodes { editedAt editor { login } } }
             }
         }
     }`, { owner: request.owner, repo: request.repo, number: request.issue_number });
@@ -278,7 +289,10 @@ async function readTimeline(github, request, issue, env) {
             if (sameLogin(node.actor?.login, issue.user?.login)) authorTitle = node.currentTitle;
         }
     }
-    return { tracking, reopenedByPerson, authorTitle: authorTitle ?? issue.title };
+    const authorEditedAt = (data?.repository?.issue?.userContentEdits?.nodes ?? [])
+        .filter(edit => sameLogin(edit?.editor?.login, issue.user?.login))
+        .map(edit => edit.editedAt).sort().at(-1) ?? null;
+    return { tracking, reopenedByPerson, authorTitle: authorTitle ?? issue.title, authorEditedAt };
 }
 
 async function loadIssue(github, request, env) {
@@ -334,11 +348,12 @@ function describe(core, number, check) {
 }
 
 async function discoverTriage({ github, context, core, env = process.env, now = Date.now() }) {
-    const select = (issues, noLogs, skipped) => {
+    // issues: for the model; logs: for the logs rule (handleLogs), which decides for itself.
+    const select = (issues, logs, skipped) => {
         if (!issues.length) core.info('No issue needs triage.');
         core.setOutput('issues', JSON.stringify(issues));
-        core.setOutput('no_logs', JSON.stringify(noLogs));
-        return { issues, noLogs, skipped };
+        core.setOutput('logs', JSON.stringify(logs));
+        return { issues, logs, skipped };
     };
     const one = async (number, options) => {
         const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number: number });
@@ -394,6 +409,16 @@ async function discoverTriage({ github, context, core, env = process.env, now = 
         if (check.eligible) selected.push(issue.number);
         else if (check.noLogs) noLogs.push(issue.number);
         else skipped.push({ number: issue.number, reason: check.reason });
+    }
+    // What is still labelled needs-logs goes to the logs rule as well: closed if it still has
+    // none, unlabelled if it got them.
+    const labelled = await github.paginate(github.rest.issues.listForRepo, {
+        ...context.repo, state: 'open', labels: LOGS_LABEL.name, per_page: 100,
+    });
+    for (const issue of labelled) {
+        // A job a number, so the list stays well under the matrix's limit; the rest wait.
+        if (noLogs.length >= MAX_LOGS_PER_SWEEP) break;
+        if (!issue.pull_request && !noLogs.includes(issue.number) && !selected.includes(issue.number)) noLogs.push(issue.number);
     }
     return select(selected, noLogs, skipped);
 }
@@ -772,7 +797,7 @@ async function publishTriage({ github, context, core, env = process.env }) {
     if (latestReason) return skip(core, latestReason);
     // A pending comment of these inputs is an earlier attempt whose closing failed: it is
     // finished in place rather than answered again.
-    const pending = pendingTriage(latest.comments, snapshot.input_id, env);
+    const pending = pendingAnswer(latest.comments, snapshot.input_id, env);
     const repo = { owner: request.owner, repo: request.repo };
     const write = async (text, existing) => existing
         ? (await github.rest.issues.updateComment({ ...repo, comment_id: existing.id, body: text })).data
@@ -821,71 +846,44 @@ async function markTriageError({ github, context, core, env = process.env }) {
 
 // Closes a report without logs, the way a triage closes: the reply goes up pending (saying
 // nothing of closing), the issue is closed, and the reply is finished then. A closing that
-// fails leaves the reply pending, and the next run finishes it in the same comment.
+// fails leaves the reply pending, and the next run finishes it in the same comment. The reply
+// carries a marker of its own kind: it is not a triage round.
 async function closeForLogs(github, core, request, thread, env) {
-    const { issue, comments, timeline } = thread;
-    const reason = exemptReason(issue, comments, timeline)
-        ?? (issue.state !== 'open' ? 'it is closed' : null)
-        ?? (hasLogs(issue, comments) ? 'it has logs' : null);
-    if (reason) {
-        core.info(`Leaving issue #${request.issue_number} open: ${reason}.`);
-        return false;
-    }
     const repository = `${request.owner}/${request.repo}`;
     const repo = { owner: request.owner, repo: request.repo };
     const id = threadId(thread);
-    const reply = closed => `${noLogsReply(repository, closed)}\n\n${marker(id, closed ? 'closed' : 'pending')}\n${SIGNATURE}`;
-    const pending = pendingTriage(comments, id, env);
+    const reply = closed => `${noLogsReply(repository, closed)}\n\n${marker(id, closed ? 'closed' : 'pending', 'logs')}\n${SIGNATURE}`;
+    const pending = pendingAnswer(thread.comments, id, env, 'logs');
     const { data: comment } = pending
         ? await github.rest.issues.updateComment({ ...repo, comment_id: pending.id, body: reply(false) })
         : await github.rest.issues.createComment({ ...request, body: reply(false) });
-    await syncLabels(github, request, core, issue, { label: TRIAGE_LABELS.needs_info.name, logs: 'add' });
-    await closeIssue(github, issue, 'NOT_PLANNED', null);
+    await syncLabels(github, request, core, thread.issue, { label: TRIAGE_LABELS.needs_info.name, logs: 'add' });
+    await closeIssue(github, thread.issue, 'NOT_PLANNED', null);
     await github.rest.issues.updateComment({ ...repo, comment_id: comment.id, body: reply(true) });
-    core.info(`Closed issue #${request.issue_number}: it has no logs.`);
-    return true;
 }
 
-// The logs rule, in a job that may write. It closes the reports without logs discovery found
-// (NO_LOGS), and on a sweep (SWEEP=true) the open ones labelled needs-logs too: an earlier
-// triage's or a person's label. One given its logs since only loses the label; one whose
-// thread the project answered in is left to the project.
+// The logs rule for one issue (ISSUE_NUMBER), in a job that may write: an open report without
+// logs is closed; one labelled needs-logs (by an earlier triage, or by a person) that has its
+// logs now only loses the label. What triage stays out of, this stays out of too, labels
+// included.
 async function handleLogs({ github, context, core, env = process.env }) {
-    let listed;
-    try {
-        listed = JSON.parse(env.NO_LOGS || '[]');
-    } catch {
-        listed = null;
+    core.setOutput('outcome', 'left');
+    const request = issueRequest(context, env);
+    const thread = await loadIssue(github, request, env);
+    const { issue, comments, timeline } = thread;
+    const reason = exemptReason(issue, comments, timeline) ?? (issue.state !== 'open' ? 'it is closed' : null);
+    if (reason) return skip(core, reason);
+    if (hasLogs(issue, comments)) {
+        if (!labelNames(issue).includes(LOGS_LABEL.name)) return skip(core, 'it has logs');
+        await syncLabels(github, request, core, issue, { label: null, logs: 'remove' });
+        core.info(`Issue #${request.issue_number} has its logs now: ${LOGS_LABEL.name} removed.`);
+        core.setOutput('outcome', 'unlabelled');
+        return { outcome: 'unlabelled' };
     }
-    if (!Array.isArray(listed) || !listed.every(number => parseNumber(number))) throw new Error('Invalid NO_LOGS');
-    const numbers = new Set(listed);
-    if (env.SWEEP === 'true') {
-        const labelled = await github.paginate(github.rest.issues.listForRepo, {
-            ...context.repo, state: 'open', labels: LOGS_LABEL.name, per_page: 100,
-        });
-        for (const issue of labelled) if (!issue.pull_request) numbers.add(issue.number);
-    }
-    const closed = [];
-    const failures = [];
-    for (const number of numbers) {
-        const request = { ...context.repo, issue_number: number };
-        try {
-            const thread = await loadIssue(github, request, env);
-            if (thread.issue.state === 'open' && hasLogs(thread.issue, thread.comments)) {
-                if (labelNames(thread.issue).includes(LOGS_LABEL.name)) {
-                    await syncLabels(github, request, core, thread.issue, { label: null, logs: 'remove' });
-                    core.info(`Issue #${number} has its logs now: ${LOGS_LABEL.name} removed.`);
-                }
-                continue;
-            }
-            if (await closeForLogs(github, core, request, thread, env)) closed.push(number);
-        } catch (error) {
-            failures.push(`#${number}: ${error.message}`);
-        }
-    }
-    core.setOutput('closed', JSON.stringify(closed));
-    if (failures.length) throw new Error(`Could not handle ${failures.join('; ')}`);
-    return { closed };
+    await closeForLogs(github, core, request, thread, env);
+    core.info(`Closed issue #${request.issue_number}: it has no logs.`);
+    core.setOutput('outcome', 'closed');
+    return { outcome: 'closed' };
 }
 
 module.exports = {
