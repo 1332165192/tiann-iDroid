@@ -6,8 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const {
-    VERDICT_LABELS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview, validateResult, verdict,
-    changedLines, readDiff, renderReview, publishReview, markReviewError,
+    VERDICT_LABELS, MAX_ADVISORY_FINDINGS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview,
+    validateResult, verdict, limitFindings, changedLines, readDiff, renderReview, publishReview, markReviewError,
 } = require('./pr-review.cjs');
 
 const HEAD = 'a'.repeat(40);
@@ -228,24 +228,78 @@ test('sorts inline findings by severity and supports removed-line anchors in one
     assert.equal(h.state.posts[0].comments[0].side, 'LEFT');
 });
 
-test('skips identical inputs but reviews a description edit on the same head', async t => {
-    const h = harness(t);
-    const initial = await h.prepare();
+test('a description edit is reviewed while the requirement or approach did not pass, not after they did', async t => {
+    // Both stages passed: the description can no longer change the outcome.
+    const settled = harness(t);
+    const initial = await settled.prepare();
     assert.equal(initial.mode, 'initial');
-    h.state.reviews = [review({ body: renderReview(result(), initial).body })];
-    assert.equal((await h.prepare()).skipped, true);
-    assert.equal(h.state.outputs.should_review, 'false');
+    settled.state.reviews = [review({ body: renderReview(result(), initial).body })];
+    assert.equal((await settled.prepare()).skipped, true);
+    assert.equal(settled.state.outputs.should_review, 'false');
+    settled.state.pull.body += '\nThe target is the metadata search, not full-text search.';
+    assert.equal((await settled.prepare()).skipped, true);
+    assert.match(settled.state.outputs.skip_reason, /only the description or the policy changed/);
+    // A run by hand reviews it anyway.
+    settled.env.RETRY_ERROR = 'true';
+    assert.equal((await settled.prepare()).mode, 'follow_up_context');
 
-    h.state.pull.body += '\nThe target is the metadata search, not full-text search.';
-    const revised = await h.prepare();
+    // The requirement waits for clarification: the description is what answers it.
+    const open = harness(t);
+    const first = await open.prepare();
+    open.state.reviews = [review({ body: renderReview(result('needs_clarification'), first).body })];
+    open.state.pull.body += '\nThe target is the metadata search, not full-text search.';
+    const revised = await open.prepare();
     assert.equal(revised.mode, 'follow_up_context');
-    assert.notEqual(revised.input_id, initial.input_id);
-    assert.equal(revised.pull.head_sha, initial.pull.head_sha);
+    assert.notEqual(revised.input_id, first.input_id);
+    assert.equal(revised.pull.head_sha, first.pull.head_sha);
     assert.equal(revised.previous_review.id, 1);
-    assert.equal(h.state.outputs.should_review, 'true');
+    assert.equal(open.state.outputs.should_review, 'true');
     // Text clarification can unlock a full review without any code push.
-    await h.publish(result());
-    assert.match(h.state.posts[0].body, /follow-up after context changes/);
+    await open.publish(result());
+    assert.match(open.state.posts[0].body, /follow-up after context changes/);
+});
+
+test('a policy change reviews again only what did not pass', async t => {
+    const blocked = result();
+    blocked.code.findings = [finding({ severity: 'Major' })];
+    for (const [name, outcome, again] of [
+        ['a pass', result(), false],
+        ['a Major finding', blocked, true],
+        ['a question', result('needs_clarification'), true],
+    ]) {
+        const h = harness(t);
+        const snapshot = await h.prepare();
+        // Reviewed under an older policy: its input marker no longer matches.
+        const older = { ...snapshot, policy_digest: 'e'.repeat(64), input_id: 'f'.repeat(64) };
+        h.state.reviews = [review({ body: renderReview(outcome, older).body })];
+        await h.prepare();
+        assert.equal(h.state.outputs.should_review, again ? 'true' : 'false', name);
+    }
+});
+
+test('new commits or a new target are always reviewed', async t => {
+    for (const change of [h => { h.state.pull.head.sha = 'c'.repeat(40); }, h => { h.state.pull.base.ref = 'release'; }]) {
+        const h = harness(t);
+        const snapshot = await h.prepare();
+        h.state.reviews = [review({ body: renderReview(result(), snapshot).body })];
+        change(h);
+        await h.prepare();
+        assert.equal(h.state.outputs.should_review, 'true');
+    }
+});
+
+test('a review from before its state was kept stands only behind a pass label', async t => {
+    const passed = harness(t);
+    passed.state.reviews = [review()];
+    passed.state.pull.labels = [{ name: label('pass') }];
+    assert.equal((await passed.prepare()).skipped, true);
+    assert.match(passed.state.outputs.skip_reason, /latest review of this head passed/);
+
+    const changes = harness(t);
+    changes.state.reviews = [review()];
+    changes.state.pull.labels = [{ name: label('needs_changes') }];
+    await changes.prepare();
+    assert.equal(changes.state.outputs.should_review, 'true');
 });
 
 test('legacy review is context, not a new-policy approval or duplicate', async t => {
@@ -452,6 +506,33 @@ test('verdict passes with Minor/Nit findings and blocks on Blocker/Major or a no
     assert.equal(verdict(result('pass', 'needs_clarification')), 'needs_clarification');
 });
 
+test('lists at most three advisory findings, in the model\'s order, and counts the rest', async t => {
+    const h = harness(t);
+    await h.prepare();
+    const value = result();
+    value.code.findings = [
+        finding({ severity: 'Nit', title: 'First advisory' }),
+        finding({ title: 'Second advisory' }),
+        finding({ severity: 'Major', title: 'A Major one' }),
+        finding({ title: 'Third advisory' }),
+        finding({ title: 'Fourth advisory' }),
+        finding({ severity: 'Blocker', title: 'A Blocker one' }),
+        finding({ title: 'Fifth advisory', line: 9999 }),
+    ];
+    await h.publish(value);
+    const [posted] = h.state.posts;
+    // Blocker and Major are all kept; a dropped finding's anchor is not checked.
+    assert.deepEqual(posted.comments.map(comment => comment.body.split('\n')[0]), [
+        '**[Blocker] A Blocker one**', '**[Major] A Major one**', '**[Minor] Second advisory**',
+        '**[Minor] Third advisory**', '**[Nit] First advisory**',
+    ]);
+    assert.match(posted.body, /2 more Minor\/Nit findings not listed\./);
+    assert.doesNotMatch(posted.body, /Fourth advisory|Fifth advisory/);
+    assert.match(posted.body, /^\*\*⚠️ Needs changes\*\* \(1 Blocker, 1 Major, 2 Minor, 1 Nit\)/);
+    assert.equal(MAX_ADVISORY_FINDINGS, 3);
+    assert.deepEqual(limitFindings(result()).omitted, 0);
+});
+
 test('leads the review with the verdict and finding counts', async t => {
     const h = harness(t);
     const snapshot = await h.prepare();
@@ -622,6 +703,17 @@ test('discoverReviews sweeps eligible PRs, skips ineligible/error/reviewed ones,
     assert.equal(h.state.outputs.prs, '[106,107]');
     // Ineligible PRs and PRs beyond the cap must not query listReviews.
     assert.deepEqual(h.state.reviewCalls, [100, 106, 107]);
+});
+
+test('discoverReviews leaves a standing review alone in a sweep, not in a run by hand', async t => {
+    const prepared = harness(t);
+    const reviewed = { ...pull(), number: 400 };
+    prepared.state.pull = structuredClone(reviewed);
+    const body = renderReview(result(), await prepared.prepare()).body;
+    const edited = { ...reviewed, body: `${reviewed.body} (reworded)` };
+    const h = discoverHarness([edited], { 400: [review({ body })] });
+    assert.deepEqual((await h.discover()).prs, []);
+    assert.deepEqual((await h.discover({ PR_NUMBER: '400' })).prs, [400]);
 });
 
 test('discoverReviews outputs an empty array when no open PRs need review', async t => {

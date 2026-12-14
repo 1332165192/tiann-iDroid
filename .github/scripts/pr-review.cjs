@@ -11,6 +11,9 @@ const SEVERITIES = ['Blocker', 'Major', 'Minor', 'Nit'];
 const DECISIONS = ['pass', 'needs_changes', 'needs_clarification'];
 // Minor and Nit findings are advisory; only these keep a PR from passing.
 const BLOCKING_SEVERITIES = ['Blocker', 'Major'];
+// A review lists at most this many advisory (Minor and Nit) findings, in the model's order;
+// the rest are only counted.
+const MAX_ADVISORY_FINDINGS = 3;
 // Exactly one of these labels marks the latest review outcome of a PR.
 const VERDICT_LABELS = {
     pass: { name: 'codex-review:pass', color: '0e8a16', description: 'iDroid Bot: all review stages passed, no Blocker/Major findings' },
@@ -53,6 +56,50 @@ function inputId(pull, digest) {
 
 function marker(id) {
     return `<!-- idroid-pr-review:v${VERSION}:${id} -->`;
+}
+
+// What a review rested on, kept in its footer beside the input marker: the commits it read
+// (head and target), the description, the policy, and how its stages and its verdict came
+// out. It lets a change of the description or of the policy alone skip a new review where
+// that change cannot alter the outcome.
+function contentId(pull) {
+    return hash([pull.head_sha, pull.base_ref]);
+}
+
+function descriptionId(pull) {
+    return hash([pull.title, pull.body]);
+}
+
+function stateMarker(snapshot, result) {
+    const stages = result.requirement.status === 'pass' && result.approach.status === 'pass' ? 'pass' : 'open';
+    return `<!-- idroid-pr-review-state:v${VERSION}:${contentId(snapshot.pull)}:${descriptionId(snapshot.pull)}`
+        + `:${snapshot.policy_digest}:${stages}:${verdict(result)} -->`;
+}
+
+function parseState(body) {
+    const match = new RegExp(`<!-- idroid-pr-review-state:v${VERSION}:([a-f0-9]{64}):([a-f0-9]{64}):([a-f0-9]{64})`
+        + ':(pass|open):(pass|needs_changes|needs_clarification) -->').exec(body || '');
+    return match ? { content: match[1], description: match[2], policy: match[3], stages: match[4], verdict: match[5] } : null;
+}
+
+// Why the latest review of this head still stands although the inputs changed, or null when a
+// new review is due. Only the description or the policy can have changed here (the exact
+// inputs were not reviewed): a description matters while the requirement or the approach did
+// not pass, since it can answer them; a policy matters while the verdict was not a pass, since
+// it can change it (to review every pull request again under a policy, bump VERSION).
+function standingReason(reviews, pull, digest, labels) {
+    const latest = reviews.find(review => review.commit_id === pull.head_sha);
+    if (!latest) return null;
+    const state = parseState(latest.body);
+    if (!state) {
+        // A review from before the state was kept: only its verdict label says how it came out.
+        const passed = (labels || []).some(label => (typeof label === 'string' ? label : label.name) === VERDICT_LABELS.pass.name);
+        return passed ? 'the latest review of this head passed, and only its description or the policy changed since' : null;
+    }
+    if (state.content !== contentId(pull)) return null;
+    if (state.description !== descriptionId(pull) && state.stages !== 'pass') return null;
+    if (state.policy !== digest && state.verdict !== 'pass') return null;
+    return 'only the description or the policy changed since the latest review of this head, and neither can change its outcome';
 }
 
 function botReviews(reviews, logins = '') {
@@ -170,6 +217,9 @@ async function needsReview(github, repo, pull, digest, env, options = {}) {
     snapshot.input_id = inputId(snapshot.pull, digest);
     const reviews = await listBotReviews(github, { ...repo, pull_number: pull.number }, env);
     if (hasReview(reviews, snapshot)) return { eligible: false, reason: 'these inputs have already been reviewed' };
+    // A run by hand reviews whatever stands.
+    const standing = options.force ? null : standingReason(reviews, snapshot.pull, digest, pull.labels);
+    if (standing) return { eligible: false, reason: standing };
     return { eligible: true };
 }
 
@@ -181,7 +231,7 @@ async function discoverReviews({ github, context, core, env = process.env }) {
         const pullNumber = parsePullNumber(rawTarget);
         if (!pullNumber) throw new Error('Invalid PR number');
         const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-        const check = await needsReview(github, context.repo, pull, digest, env, { skipErrorLabel: false });
+        const check = await needsReview(github, context.repo, pull, digest, env, { skipErrorLabel: false, force: true });
         const prs = check.eligible ? [pull.number] : [];
         core.info(check.eligible
             ? `Selected PR #${pull.number} for manual review.`
@@ -240,6 +290,10 @@ async function prepareReview({ github, context, core, env = process.env }) {
     snapshot.input_id = inputId(snapshot.pull, digest);
     const reviews = await listBotReviews(github, request, env);
     if (hasReview(reviews, snapshot)) return skip(core, 'these inputs have already been reviewed');
+    if (env.RETRY_ERROR !== 'true') {
+        const standing = standingReason(reviews, snapshot.pull, digest, pull.labels);
+        if (standing) return skip(core, standing);
+    }
 
     const latest = reviews[0];
     snapshot.mode = !latest ? 'initial'
@@ -337,6 +391,18 @@ function validateResult(raw) {
     return result;
 }
 
+// The most consequential advisory findings come first (the prompt asks for that order); past
+// MAX_ADVISORY_FINDINGS they are only counted. Blocker and Major findings are all kept.
+function limitFindings(result) {
+    let advisory = 0;
+    const findings = result.code.findings.filter(finding =>
+        BLOCKING_SEVERITIES.includes(finding.severity) || ++advisory <= MAX_ADVISORY_FINDINGS);
+    return {
+        result: { ...result, code: { ...result.code, findings } },
+        omitted: result.code.findings.length - findings.length,
+    };
+}
+
 function verdict(result) {
     const stages = [result.requirement.status, result.approach.status];
     if (stages.includes('needs_changes')) return 'needs_changes';
@@ -404,6 +470,7 @@ const LABELS = {
         not_reviewed: 'Not reviewed', reviewed: 'Reviewed', evidence: 'Evidence', suggestions: 'Suggestions',
         fix: 'Suggested fix', noFindings: 'No reportable code issues found.',
         notRun: 'Not run (automation; PR code execution is prohibited).',
+        omitted: count => `${count} more Minor/Nit finding${count === 1 ? '' : 's'} not listed.`,
         headline: { pass: '✅ All stages passed', needs_changes: '⚠️ Needs changes', needs_clarification: '❓ Needs clarification' },
         counts: items => ` (${items.join(', ')})`,
     },
@@ -415,12 +482,13 @@ const LABELS = {
         not_reviewed: '未评审', reviewed: '已评审', evidence: '依据', suggestions: '建议',
         fix: '修复建议', noFindings: '未发现可报告的代码缺陷。',
         notRun: '未运行测试（自动评审禁止执行 PR 代码）。',
+        omitted: count => `另有 ${count} 条 Minor/Nit 未列出。`,
         headline: { pass: '✅ 全部通过', needs_changes: '⚠️ 需要调整', needs_clarification: '❓ 需要澄清' },
         counts: items => `（${items.join('，')}）`,
     },
 };
 
-function renderReview(result, snapshot) {
+function renderReview(result, snapshot, { omitted = 0 } = {}) {
     const labels = LABELS[result.language];
     const counts = SEVERITIES
         .map(severity => [severity, result.code.findings.filter(finding => finding.severity === severity).length])
@@ -447,10 +515,11 @@ function renderReview(result, snapshot) {
     } else if (result.code.status === 'reviewed') {
         parts.push(labels.noFindings);
     }
+    if (omitted) parts.push(labels.omitted(omitted));
     if (result.questions.length) parts.push(`**${labels.questions}**\n\n${result.questions.map(item => `- ${item}`).join('\n')}`);
     parts.push(`**${labels.testing}**`, labels.notRun);
     if (result.testing.length) parts.push(result.testing.map(item => `- ${item}`).join('\n'));
-    parts.push(`${marker(snapshot.input_id)}\n${SIGNATURE}`);
+    parts.push(`${stateMarker(snapshot, result)}\n${marker(snapshot.input_id)}\n${SIGNATURE}`);
     return { event: 'COMMENT', commit_id: snapshot.pull.head_sha, body: parts.join('\n\n'), comments };
 }
 
@@ -474,7 +543,7 @@ async function publishReview({ github, context, core, env = process.env, getDiff
         return skip(core, 'these inputs have already been reviewed');
     }
 
-    const result = validateResult(env.REVIEW_RESULT);
+    const { result, omitted } = limitFindings(validateResult(env.REVIEW_RESULT));
     if (result.code.findings.length) {
         const lines = changedLines(getDiff(snapshot, env.GITHUB_WORKSPACE));
         for (const finding of result.code.findings) {
@@ -483,7 +552,7 @@ async function publishReview({ github, context, core, env = process.env, getDiff
             }
         }
     }
-    const payload = renderReview(result, snapshot);
+    const payload = renderReview(result, snapshot, { omitted });
     // Keep the final freshness check adjacent to the single atomic write.
     const { data: latest } = await github.rest.pulls.get(request);
     const latestReason = staleReason(latest);
@@ -512,6 +581,6 @@ async function markReviewError({ github, context, core, env = process.env }) {
 }
 
 module.exports = {
-    VERDICT_LABELS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview, validateResult, verdict,
-    changedLines, readDiff, renderReview, publishReview, markReviewError,
+    VERDICT_LABELS, MAX_ADVISORY_FINDINGS, inputId, marker, botReviews, hasReview, discoverReviews, prepareReview,
+    validateResult, verdict, limitFindings, changedLines, readDiff, renderReview, publishReview, markReviewError,
 };

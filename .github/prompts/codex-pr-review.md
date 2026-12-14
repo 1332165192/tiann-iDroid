@@ -132,6 +132,10 @@ diff for correctness, security, regressions, data loss, performance, and coverag
   for removed code. For a renamed file, use its new path on either side.
 - Severity: `Blocker`, `Major`, `Minor`, or `Nit`. Prefer high-signal findings;
   do not manufacture a quota or repeat optional design advice as a code defect.
+- Report at most three `Minor` and `Nit` findings in all, the most consequential
+  first: the publisher lists only three and counts the rest. A fourth is not worth
+  the author's round; leave it out. Every finding, `Minor` included, needs a concrete
+  trigger; one that is merely possible is a suggestion at most.
 - Provide an actionable fix. A code snippet is useful when it clarifies a fix;
   snippets are not mandatory for either design advice or code findings.
 - State testing gaps and observed CI results accurately. CI success is not proof
@@ -178,6 +182,14 @@ from the ideal: `Blocker`/`Major` need a concrete trigger that ordinary use
 reaches, or a regression from the base. A difference that only a deliberately
 adversarial or precisely timed sequence can observe, in an area where the base
 guarantees nothing comparable, is at most `Minor`.
+
+Ordinary use is what users, contributors and maintainers do every day. It is not:
+two runs racing on the same object (an event's run and a scheduled sweep, two
+sweeps); a sequence of several state changes few go through (handled twice, then
+changed, then answered); a maintainer's unusual manual step; one call to an external
+API failing between two that succeed. A finding that needs one of these is at most
+`Minor`, and usually not worth reporting, unless its consequence is a security hole
+or lost data.
 
 ### Follow-up reviews converge
 
@@ -226,6 +238,11 @@ These illustrate the threshold, not findings to copy into unrelated reviews:
   that only an unusual sequence reaches is a suggestion, not a reason to hold the
   PR for another round; a defect the fix itself introduced on an ordinary path is
   still a finding.
+- A change to a CI bot (a workflow and its script) leaves a race between an
+  event's run and the hourly sweep, or a corner that needs an issue to pass through
+  three states in a row. That is at most a `Minor` finding with a visible
+  consequence, or nothing; it does not hold the PR. That the bot closes an issue it
+  should not on an ordinary report is a `Major` finding.
 
 ## Output contract
 

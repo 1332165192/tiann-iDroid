@@ -4,9 +4,12 @@
 # .github/prompts/codex-pr-review.md; .github/scripts/pr-review.cjs finds the pull requests,
 # checks the model's answer and publishes it.
 #
-# A pull request is reviewed again when its commits, title, description or target branch
-# change, or when the prompt or the script does. Drafts, bots' pull requests and those
-# labelled bot-skip are left alone. After codex-review:error nothing retries by itself: take
+# A pull request is reviewed again when its commits or its target branch change. A change of
+# its title or description alone is reviewed again only while the last review's requirement
+# or approach did not pass (the text can answer them); a change of the prompt or the script
+# alone, only where the last review did not pass (bump VERSION in the script to review every
+# open pull request again). A review lists at most three Minor and Nit findings. Drafts,
+# bots' pull requests and those labelled bot-skip are left alone. After codex-review:error nothing retries by itself: take
 # the label off (the next sweep picks it up) or run this workflow by hand with the number.
 #
 # pull_request_target does not work in this repository, so sweeps find the pull requests
